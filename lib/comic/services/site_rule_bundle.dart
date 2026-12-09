@@ -29,7 +29,11 @@ class SiteRuleBundle {
 
   Map<String, dynamic> toJson() => {
     'format': format,
-    'version': site.readingSettings != null
+    'version': site.readingSettings?.video?.usesSitePlayer == true
+        ? 7
+        : site.mainTabTitle != SavedSiteRule.defaultMainTabTitle
+        ? 6
+        : site.readingSettings != null
         ? 5
         : site.browseTabs.isNotEmpty
         ? 4
@@ -37,6 +41,8 @@ class SiteRuleBundle {
               ? 3
               : (site.tagNavigation == null ? 1 : 2)),
     'name': site.name,
+    if (site.mainTabTitle != SavedSiteRule.defaultMainTabTitle)
+      'mainTabTitle': site.mainTabTitle,
     if (site.readingSettings != null)
       'readingSettings': site.readingSettings!.toJson(),
     if (site.browseTabs.isNotEmpty)
@@ -118,12 +124,13 @@ class SiteRuleBundle {
       final data = Map<String, dynamic>.from(value);
 
       if (data['format'] != format ||
-          !const [1, 2, 3, 4, 5].contains(data['version']) ||
+          !const [1, 2, 3, 4, 5, 6, 7].contains(data['version']) ||
           data.keys.any(
             (key) => !const {
               'format',
               'version',
               'name',
+              'mainTabTitle',
               'rules',
               'images',
               'tagNavigation',
@@ -136,22 +143,28 @@ class SiteRuleBundle {
       }
 
       if (data.containsKey('tagNavigation') &&
-          !const [2, 3, 4, 5].contains(data['version'])) {
+          !const [2, 3, 4, 5, 6, 7].contains(data['version'])) {
         throw const FormatException('タグ先設定を含む共有JSONにはバージョン2が必要です');
       }
 
       if (data.containsKey('searchSettings') &&
-          !const [3, 4, 5].contains(data['version'])) {
+          !const [3, 4, 5, 6, 7].contains(data['version'])) {
         throw const FormatException('検索設定を含む共有JSONにはバージョン3が必要です');
       }
 
       if (data.containsKey('browseTabs') &&
-          !const [4, 5].contains(data['version'])) {
+          !const [4, 5, 6, 7].contains(data['version'])) {
         throw const FormatException('タブ設定を含む共有JSONにはバージョン4が必要です');
       }
 
-      if (data.containsKey('readingSettings') && data['version'] != 5) {
+      if (data.containsKey('readingSettings') &&
+          !const [5, 6, 7].contains(data['version'])) {
         throw const FormatException('開き方設定を含む共有JSONにはバージョン5が必要です');
+      }
+
+      if (data.containsKey('mainTabTitle') &&
+          !const [6, 7].contains(data['version'])) {
+        throw const FormatException('先頭タブの名前を含む共有JSONにはバージョン6が必要です');
       }
 
       // 共有元のIDと保存日時は移植しない。
@@ -159,6 +172,8 @@ class SiteRuleBundle {
       final checked = SavedSiteRule.fromJson({
         'id': 'AAAAAAAAAAAAAAAAAAAAAA',
         'name': data['name'],
+        if (data.containsKey('mainTabTitle'))
+          'mainTabTitle': data['mainTabTitle'],
         'updatedAt': '2000-01-01T00:00:00.000Z',
         'rules': data['rules'],
         if (data.containsKey('readingSettings'))
@@ -170,6 +185,11 @@ class SiteRuleBundle {
         if (data.containsKey('tagNavigation'))
           'tagNavigation': data['tagNavigation'],
       });
+
+      if (checked.readingSettings?.video?.usesSitePlayer == true &&
+          data['version'] != 7) {
+        throw const FormatException('サイトプレーヤー設定を含む共有JSONにはバージョン7が必要です');
+      }
 
       return SiteRuleBundle._(checked);
     } on FormatException {
@@ -239,6 +259,7 @@ Future<RuleBrowseResult> checkSiteBundleStatic(
     searchSettings: site.searchSettings,
     browseTabs: site.browseTabs,
     readingSettings: site.readingSettings,
+    mainTabTitle: site.mainTabTitle,
   );
 
   final client = RuleBrowseClient(fetcher: fetcher);
