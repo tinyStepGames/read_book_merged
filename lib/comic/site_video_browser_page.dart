@@ -1,8 +1,12 @@
 import 'services/site_video_browser_error.dart';
+import 'services/site_player_webview_settings.dart';
+import 'services/site_player_dom_diagnostic.dart';
 import 'services/site_player_focus.dart';
 import 'services/site_player_reveal.dart';
 import 'services/site_player_window.dart';
 import 'site_player_chrome.dart';
+import 'site_player_view_menu.dart';
+import 'services/site_player_ios_audio.dart';
 import 'site_player_presentation.dart';
 import 'site_player_focus_selector_dialog.dart';
 import 'dart:async';
@@ -108,6 +112,8 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
   bool _mainDocumentLoaded = false;
 
   final _playerWindow = SitePlayerWindow();
+  // player-menu-pip-v1
+  final _iosAudio = SitePlayerIosAudio();
   bool _autoWindowAttempted = false;
   bool _windowChanging = false;
   bool _chromePinned = false;
@@ -116,6 +122,11 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
   bool _closing = false;
   bool _allowClose = false;
   bool _windowWarningShown = false;
+
+  // ios-player-stage1-v1
+  // この画面での比較専用。保存サイト設定やWindowsには適用しない。
+  bool _iosDesktopMode = false;
+  bool _iosActionBusy = false;
 
   bool get _immersivePlayer =>
       !_chromePinned &&
@@ -272,6 +283,8 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
   }
 
   Future<void> _restoreWindowAfterDispose() async {
+    await _iosAudio.close();
+
     try {
       await _playerWindow.close();
     } catch (_) {
@@ -317,6 +330,15 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
             onSelected: (value) {
               setState(() => _menuOpen = false);
               switch (value) {
+                case 'player-focus':
+                  unawaited(_choosePlayerFocus());
+                  break;
+                case 'player-restore':
+                  unawaited(_restorePlayerPage());
+                  break;
+                case 'pip-help':
+                  _showPipHelp();
+                  break;
                 case 'back':
                   unawaited(_backInPage());
                   break;
@@ -332,10 +354,25 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
                 case 'help':
                   _showHelp();
                   break;
+                case 'ios-display':
+                  unawaited(_changeIosDisplayMode());
+                  break;
+                case 'ios-diagnostic':
+                  unawaited(_showIosDomDiagnostic());
+                  break;
               }
             },
             itemBuilder: (_) => [
               if (_prepared) ...[
+                ...sitePlayerViewMenuItems(
+                  busy: _playerFocusBusy || _iosActionBusy || _closing,
+                  concealed: _playerReveal.concealed,
+                ),
+                if (Platform.isIOS)
+                  const PopupMenuItem(
+                    value: 'pip-help',
+                    child: Text('小窓再生（PiP）の使い方'),
+                  ),
                 const PopupMenuItem(value: 'back', child: Text('ページ内で戻る')),
                 const PopupMenuItem(value: 'home', child: Text('この話の掲載ページへ戻る')),
                 const PopupMenuItem(value: 'reload', child: Text('再読み込み')),
@@ -345,6 +382,18 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
                   value: 'copy',
                   child: Text('掲載ページのURLをコピー'),
                 ),
+              if (Platform.isIOS && _prepared) ...[
+                PopupMenuItem(
+                  value: 'ios-display',
+                  enabled: !_iosActionBusy && !_playerFocusBusy && !_closing,
+                  child: Text(_iosDesktopMode ? '標準表示で開き直す' : 'PC向け表示で開き直す'),
+                ),
+                PopupMenuItem(
+                  value: 'ios-diagnostic',
+                  enabled: !_iosActionBusy && !_playerFocusBusy && !_closing,
+                  child: const Text('要素診断（iOS）'),
+                ),
+              ],
               const PopupMenuItem(value: 'help', child: Text('この再生方式について')),
             ],
           ),
@@ -378,6 +427,9 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
       } else if (Platform.isWindows) {
         environment = await _SiteVideoWebViewEnvironment.get();
       }
+
+      // 音声カテゴリの準備だけを行い、自動再生は追加しない。
+      await _iosAudio.prepare();
 
       if (!mounted) return;
 
@@ -757,6 +809,13 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
   }
 
   Future<void> _checkPlayerFocus() async {
+    // 背景移行中の寸法変化を、配置失敗として扱わない。
+    // Windowsの監視条件は変えない。
+    if (Platform.isIOS &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+
     final controller = _controller;
 
     if (!mounted ||
@@ -806,60 +865,212 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
     }
   }
 
-  Widget _playerFocusControls() => SafeArea(
+  Widget _playerVerificationControls() => SafeArea(
     top: false,
     child: Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilledButton.icon(
-                key: const ValueKey('site-player-focus'),
-                onPressed: _playerFocusBusy || _playerReveal.concealed
-                    ? null
-                    : _choosePlayerFocus,
-                icon: const Icon(Icons.crop_free),
-                label: Text(_playerFocusBusy ? '切り替え中…' : 'プレーヤーのみ表示'),
-              ),
-              OutlinedButton.icon(
-                key: const ValueKey('site-player-restore'),
-                onPressed: _playerFocusBusy ? null : _restorePlayerPage,
-                icon: const Icon(Icons.web),
-                label: const Text('ページ全体に戻す'),
-              ),
-            ],
-          ),
-          if (widget.verifySettings) ...[
-            const SizedBox(height: 8),
-            FilledButton.icon(
-              key: const ValueKey('site-player-verification-complete'),
-              onPressed: _playerOnly && !_playerFocusBusy
-                  ? () => unawaited(_closePlayer(true))
-                  : null,
-              icon: const Icon(Icons.check),
-              label: const Text('映像・音声を確認したので設定画面へ戻る'),
-            ),
-          ],
-          const SizedBox(height: 6),
-          Text(
-            _playerReveal.concealed
-                ? (_playerReveal.waiting
-                      ? 'プレーヤーの出現と配置を確認しています。'
-                      : 'プレーヤーを表示できませんでした。')
-                : _playerOnly
-                ? 'プレーヤー領域を表示中。再生操作はサイト側の機能を使います。'
-                : 'ページ全体を表示中。再生できることを確認してから切り替えてください。',
-            style: const TextStyle(color: Colors.white60, fontSize: 12),
-          ),
-        ],
+      padding: const EdgeInsets.all(12),
+      child: FilledButton.icon(
+        key: const ValueKey('site-player-verification-complete'),
+        onPressed: _playerOnly && !_playerFocusBusy
+            ? () => unawaited(_closePlayer(true))
+            : null,
+        icon: const Icon(Icons.check),
+        label: const Text('映像・音声を確認したので設定画面へ戻る'),
       ),
     ),
   );
+
+  void _showPipHelp() {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('小窓再生（PiP）'),
+        content: const SingleChildScrollView(
+          child: Text(
+            '動画を再生し、サイト側プレーヤーに小窓再生ボタンがあれば'
+            'そのボタンを押してください。\n'
+            '全画面再生の操作部に表示される場合もあります。\n\n'
+            '対応するプレーヤーでは、ホーム画面や別のアプリへ移った後も'
+            'iOSの小窓で視聴できます。\n\n'
+            'アプリを離れただけで自動的に小窓になるかどうかは、'
+            '端末とサイト側の対応により異なります。\n'
+            'ボタンがない場合や小窓にならない場合は、'
+            'このプレーヤーでは利用できない可能性があります。\n\n'
+            'アプリ内の戻るボタンは再生画面を閉じる操作です。'
+            'アプリの強制終了後の再生は対象外です。',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('閉じる'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _changeIosDisplayMode() async {
+    if (!Platform.isIOS ||
+        _iosActionBusy ||
+        _playerFocusBusy ||
+        _closing ||
+        !_prepared) {
+      return;
+    }
+
+    final controller = _controller;
+    final policy = _policy;
+    if (controller == null || policy == null) return;
+
+    final nextDesktop = !_iosDesktopMode;
+    final document = _playerFocusDocument;
+
+    setState(() => _iosActionBusy = true);
+
+    try {
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(nextDesktop ? 'PC向け表示を試す' : '標準表示へ戻す'),
+          content: const Text(
+            'この話の掲載ページを開き直します。\n'
+            'サーバー選択や再生操作はやり直しになります。\n\n'
+            '変更はこの画面を閉じるまでです。'
+            '保存済みサイト設定やCookieの設定は変更しません。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('キャンセル'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('開き直す'),
+            ),
+          ],
+        ),
+      );
+
+      if (!mounted ||
+          _closing ||
+          accepted != true ||
+          document != _playerFocusDocument ||
+          !identical(controller, _controller)) {
+        return;
+      }
+
+      // 古いdocumentに対するフォーカス待機を止める。
+      _playerFocusDocument++;
+      _playerRevealDeadline?.cancel();
+      _playerFocusTimer?.cancel();
+      _playerReveal.showPage();
+
+      await controller
+          .setSettings(
+            settings: buildSitePlayerWebViewSettings(
+              isIOS: true,
+              desktopMode: nextDesktop,
+            ),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (!mounted || _closing || !identical(controller, _controller)) {
+        return;
+      }
+
+      setState(() {
+        _iosDesktopMode = nextDesktop;
+        _playerOnly = false;
+        _error = null;
+      });
+
+      _beginPlayerPresentation();
+
+      await controller
+          .loadUrl(
+            urlRequest: URLRequest(url: WebUri(policy.initial.toString())),
+          )
+          .timeout(const Duration(seconds: 15));
+    } catch (_) {
+      _notice('表示モードを切り替えられませんでした。ページを開き直してください。');
+    } finally {
+      if (mounted) setState(() => _iosActionBusy = false);
+    }
+  }
+
+  Future<void> _showIosDomDiagnostic() async {
+    if (!Platform.isIOS ||
+        _iosActionBusy ||
+        _playerFocusBusy ||
+        _closing ||
+        !_prepared) {
+      return;
+    }
+
+    final controller = _controller;
+    if (controller == null) return;
+
+    final document = _playerFocusDocument;
+    setState(() => _iosActionBusy = true);
+
+    try {
+      final raw = await controller
+          .evaluateJavascript(
+            source: buildSitePlayerDomDiagnosticScript(_playerFocusSelector),
+          )
+          .timeout(const Duration(seconds: 8));
+
+      if (!mounted || _closing || !identical(controller, _controller)) {
+        return;
+      }
+
+      if (document != _playerFocusDocument) {
+        _notice('診断中にページが変わりました。読み込み後にもう一度お試しください。');
+        return;
+      }
+
+      final diagnostic = SitePlayerDomDiagnostic.decode(raw);
+      final report = diagnostic.format(
+        selector: _playerFocusSelector,
+        desktopMode: _iosDesktopMode,
+      );
+
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('サイトプレーヤー要素診断'),
+          content: SizedBox(
+            width: 560,
+            child: SingleChildScrollView(child: SelectableText(report)),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => unawaited(_copyIosDiagnostic(report)),
+              child: const Text('診断をコピー'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('閉じる'),
+            ),
+          ],
+        ),
+      );
+    } catch (_) {
+      _notice('診断を取得できませんでした。ページの読み込み後に再試行してください。');
+    } finally {
+      if (mounted) setState(() => _iosActionBusy = false);
+    }
+  }
+
+  Future<void> _copyIosDiagnostic(String report) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: report));
+      _notice('診断をコピーしました。');
+    } catch (_) {
+      _notice('診断をコピーできませんでした。');
+    }
+  }
 
   void _showHelp() {
     showDialog<void>(
@@ -941,6 +1152,7 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
     final policy = _policy!;
 
     return SitePlayerPresentation(
+      keepChildPainted: Platform.isIOS,
       concealed: _playerReveal.concealed,
       waiting: _playerReveal.waiting,
       message: _playerReveal.message,
@@ -955,17 +1167,9 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
             initialUrlRequest: URLRequest(
               url: WebUri(policy.initial.toString()),
             ),
-            initialSettings: InAppWebViewSettings(
-              javaScriptEnabled: true,
-              useShouldOverrideUrlLoading: true,
-              mediaPlaybackRequiresUserGesture: true,
-              allowsInlineMediaPlayback: true,
-              javaScriptCanOpenWindowsAutomatically: false,
-              supportMultipleWindows: true,
-              allowFileAccessFromFileURLs: false,
-              allowUniversalAccessFromFileURLs: false,
-              useOnDownloadStart: true,
-              incognito: true,
+            initialSettings: buildSitePlayerWebViewSettings(
+              isIOS: Platform.isIOS,
+              desktopMode: _iosDesktopMode,
             ),
             onWebViewCreated: (controller) {
               _controller = controller;
@@ -1160,13 +1364,17 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
         backgroundColor: Colors.black,
         body: SitePlayerChrome(
           immersive: _immersivePlayer,
-          pinned: _menuOpen || _playerFocusBusy || _windowChanging,
+          pinned:
+              _menuOpen ||
+              _playerFocusBusy ||
+              _windowChanging ||
+              _iosActionBusy,
           // player-controls-top-only-v1
           top: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               _playerToolbar(),
-              if (_prepared)
+              if (_prepared && widget.verifySettings)
                 ConstrainedBox(
                   constraints: BoxConstraints(
                     maxHeight: MediaQuery.sizeOf(context).height * 0.55,
@@ -1174,7 +1382,7 @@ class _SiteVideoBrowserPageState extends State<SiteVideoBrowserPage> {
                   child: SingleChildScrollView(
                     child: Material(
                       color: Colors.black87,
-                      child: _playerFocusControls(),
+                      child: _playerVerificationControls(),
                     ),
                   ),
                 ),
