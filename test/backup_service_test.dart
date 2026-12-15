@@ -149,10 +149,6 @@ Uint8List buildBackup({
 
   final encoded = ZipEncoder().encode(archive);
 
-  if (encoded == null) {
-    throw StateError('テスト用ZIPを作成できませんでした。');
-  }
-
   return Uint8List.fromList(encoded);
 }
 

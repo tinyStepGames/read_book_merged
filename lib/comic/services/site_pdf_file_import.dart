@@ -86,7 +86,7 @@ Future<File> importSitePdfStream({
     final saved = await temporary.rename(destination.path);
 
     // 初回も再利用時も同じ検証・正規化を通す。
-    return store.validateFile(saved);
+    return await store.validateFile(saved);
   } finally {
     if (await temporaryDirectory.exists()) {
       await temporaryDirectory.delete(recursive: true);
