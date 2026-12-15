@@ -1,10 +1,13 @@
 import 'video_download_page.dart';
+import 'local_pdf_reader_page.dart';
+// native-local-pdf-v1
 import 'services/rule_video_support.dart';
 import 'site_browse_tabs_view.dart';
 import 'site_search_page.dart';
 import 'services/work_tag_link.dart';
 import 'services/tag_browse_plan.dart';
 import 'dart:async';
+import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'services/opened_chapter_store.dart';
@@ -12,6 +15,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'services/headless_download_page.dart';
+import 'services/browse_web_session.dart';
+import 'services/site_pdf_mode_support.dart';
+import 'site_document_reader_page.dart';
+// site-document-reader-v1
+// browse-session-persistence-v1
+import 'services/browse_auth_recovery.dart';
+import 'services/browse_webview_state.dart';
+// ios-browse-session-v1
+import 'browse_auth_recovery_button.dart';
+import 'rendered_rule_page.dart';
 import 'services/browse_snapshot_cache.dart';
 import 'services/html_probe.dart';
 import 'services/rule_diagnostics.dart';
@@ -141,6 +154,11 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
     }
   }
 
+  // browse-auth-recovery-v1
+  BrowseAuthRecoveryRequest? _browseRecovery;
+  bool _recoveryForMore = false;
+  bool _recoveringBrowse = false;
+
   CancelToken? _cancel;
   RuleBrowseResult? _result;
   bool _busy = true;
@@ -175,7 +193,7 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
     }
   }
 
-  Future<void> _loadMore() async {
+  Future<void> _loadMore({RenderedRulePageFetcher? recoveredFetcher}) async {
     final pagination = _pagination;
     final current = _result;
     final cancel = _cancel;
@@ -197,6 +215,8 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
     setState(() {
       _moreBusy = true;
       _moreError = '';
+      _browseRecovery = null;
+      _recoveryForMore = false;
     });
 
     try {
@@ -205,7 +225,7 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
         kind: 'works',
         pageNumber: nextPage,
         cancelToken: cancel,
-        renderedFetcher: _fetchRendered,
+        renderedFetcher: recoveredFetcher ?? _fetchRendered,
       );
 
       if (!mounted || generation != _generation || cancel.isCancelled) {
@@ -328,6 +348,8 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
                   style: const TextStyle(color: Colors.orangeAccent),
                 ),
               ),
+            if (_browseRecovery != null && _recoveryForMore)
+              _browseRecoveryButton(),
             OutlinedButton.icon(
               onPressed: _loadMore,
               icon: Icon(
@@ -387,6 +409,47 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
           _chapterOrder,
         );
 
+  bool get _canOpenSiteDocument =>
+      !_isWorks &&
+      !usesRuleVideo(widget.navigationSite ?? widget.site) &&
+      canUseSitePdfReader(
+        settings: (widget.navigationSite ?? widget.site).readingSettings,
+        workUrl: widget.targetUrl,
+        isWindows: Platform.isWindows,
+        isIOS: Platform.isIOS,
+        isAndroid: Platform.isAndroid,
+      );
+
+  Future<void> _openSiteDocument({RuleBrowseItem? chapter}) async {
+    if (!_canOpenSiteDocument || _busy || _openingItem) return;
+
+    setState(() => _openingItem = true);
+
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => SiteDocumentReaderPage(
+            workUrl: widget.targetUrl!,
+            selectedVolumeTitle: chapter?.title,
+            title: _result?.workDetails.title.isNotEmpty == true
+                ? _result!.workDetails.title
+                : widget.workTitle ?? 'サイトで読む',
+          ),
+        ),
+      );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('サイトの閲覧画面を開けませんでした。')));
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _openingItem = false);
+      }
+    }
+  }
+
   Widget _workSection() {
     final details = _result?.workDetails ?? const WorkPageDetails();
     final resume = widget.resumeChapter;
@@ -432,7 +495,29 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
             fallbackThumbnail: widget.workThumbnail,
             onTagTap: (tag) => _openTag(tag),
           ),
+          if (_canOpenSiteDocument) ...[
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              key: const ValueKey('site-document-open'),
+              onPressed: _busy || _openingItem ? null : _openSiteDocument,
+              icon: const Icon(Icons.menu_book_outlined),
+              label: const Text('PDFを読む（巻選択）'),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              Platform.isWindows
+                  ? '下の巻一覧からも開けます。'
+                        'サイトの読む操作後、上部のPDFアイコンから'
+                        '取得できたPDFをアプリのリーダーで読めます。'
+                  : '下の巻一覧からPDF画面を開けます。'
+                        '端末に保存済みのPDFは、閲覧画面上部の'
+                        'ファイルアイコンから選び、作品・巻へ登録できます。'
+                        'サイトからの直接受信は未対応です。',
+              style: const TextStyle(color: Colors.white60, fontSize: 12),
+            ),
+          ],
           if (widget.targetUrl != null &&
+              !_canOpenSiteDocument &&
               !usesRuleVideo(widget.navigationSite ?? widget.site)) ...[
             const SizedBox(height: 16),
             RuleBatchDownloadPanel(
@@ -618,11 +703,25 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
     });
   }
 
+  Future<HtmlProbePage> _fetchDownloadRendered(
+    String input, {
+    required CancelToken cancelToken,
+    required String allowedOrigin,
+    required String groupSelector,
+  }) => _fetchRendered(
+    input,
+    cancelToken: cancelToken,
+    allowedOrigin: allowedOrigin,
+    groupSelector: groupSelector,
+    retainBrowseSession: false,
+  );
+
   Future<HtmlProbePage> _fetchRendered(
     String input, {
     required CancelToken cancelToken,
     required String allowedOrigin,
     required String groupSelector,
+    bool retainBrowseSession = true,
   }) async {
     if (!mounted || cancelToken.isCancelled) {
       throw StateError('取得を中止しました');
@@ -637,6 +736,12 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
         allowedOrigin: allowedOrigin,
         groupSelector: groupSelector,
         fastForLists: _isWorks,
+        persistBrowseSession: usePersistentBrowseWebView(
+          requested: retainBrowseSession,
+          isWindows: Platform.isWindows,
+          isIOS: Platform.isIOS,
+          isAndroid: Platform.isAndroid,
+        ),
       );
 
       if (!mounted || cancelToken.isCancelled) {
@@ -644,6 +749,29 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
       }
 
       return page;
+    } catch (error) {
+      if (mounted &&
+          !cancelToken.isCancelled &&
+          identical(cancelToken, _cancel) &&
+          (isBrowseAccessDenied(error) ||
+              canOfferIosBrowseRecovery(
+                error: error,
+                input: input,
+                allowedOrigin: allowedOrigin,
+                groupSelector: groupSelector,
+                isIOS: Platform.isIOS,
+                isAndroid: Platform.isAndroid,
+                requested: retainBrowseSession,
+                cancelled: cancelToken.isCancelled,
+              ))) {
+        _browseRecovery = BrowseAuthRecoveryRequest(
+          input: input,
+          allowedOrigin: allowedOrigin,
+          groupSelector: groupSelector,
+        );
+        _recoveryForMore = _moreBusy && !_busy;
+      }
+      rethrow;
     } finally {
       assert(() {
         debugPrint('[browse] rendered_fetch=${clock.elapsedMilliseconds}ms');
@@ -652,7 +780,81 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
     }
   }
 
-  Future<void> _load({bool useCache = false}) async {
+  Widget _browseRecoveryButton() => BrowseAuthRecoveryButton(
+    busy: _recoveringBrowse,
+    onPressed: _recoveringBrowse ? null : _recoverBrowsePage,
+  );
+
+  Future<void> _recoverBrowsePage() async {
+    final request = _browseRecovery;
+    final cancel = _cancel;
+
+    if (_busy ||
+        _moreBusy ||
+        _recoveringBrowse ||
+        request == null ||
+        cancel == null ||
+        cancel.isCancelled ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+
+    final generation = _generation;
+    final forMore = _recoveryForMore;
+
+    setState(() => _recoveringBrowse = true);
+
+    try {
+      final page = await Navigator.of(context).push<HtmlProbePage>(
+        MaterialPageRoute<HtmlProbePage>(
+          builder: (_) => RenderedRulePage(
+            url: request.input,
+            allowedOrigin: request.allowedOrigin,
+            groupSelector: request.groupSelector,
+            cancelToken: cancel,
+            manualCapture: true,
+          ),
+        ),
+      );
+
+      if (!mounted ||
+          generation != _generation ||
+          cancel.isCancelled ||
+          page == null) {
+        return;
+      }
+
+      final fetcher = capturedBrowseRecoveryFetcher(request, page);
+
+      if (forMore) {
+        await _loadMore(recoveredFetcher: fetcher);
+      } else {
+        await _load(recoveredFetcher: fetcher);
+      }
+    } catch (error) {
+      if (!mounted || generation != _generation || cancel.isCancelled) {
+        return;
+      }
+
+      setState(() {
+        final message = 'ページから取得できませんでした：$error';
+        if (forMore) {
+          _moreError = message;
+        } else {
+          _status = message;
+        }
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _recoveringBrowse = false);
+      }
+    }
+  }
+
+  Future<void> _load({
+    bool useCache = false,
+    RenderedRulePageFetcher? recoveredFetcher,
+  }) async {
     final totalClock = Stopwatch()..start();
 
     await _restoreLayout();
@@ -703,6 +905,8 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
     setState(() {
       _busy = true;
       _moreBusy = false;
+      _browseRecovery = null;
+      _recoveryForMore = false;
       _hasMore = false;
       _moreError = '';
       _pagingEnd = '';
@@ -718,7 +922,7 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
         kind: widget.kind,
         targetUrl: widget.targetUrl,
         cancelToken: cancel,
-        renderedFetcher: _fetchRendered,
+        renderedFetcher: recoveredFetcher ?? _fetchRendered,
       );
 
       if (!mounted || generation != _generation || cancel.isCancelled) {
@@ -836,6 +1040,13 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
         _openingItem = false;
       }
 
+      return;
+    }
+
+    // site-native-pdf-connection-v1
+    // 巻URLを画像リーダーへ渡さず、サイト本来の作品ページを経由する。
+    if (!_isWorks && _canOpenSiteDocument) {
+      await _openSiteDocument(chapter: item);
       return;
     }
 
@@ -1054,7 +1265,10 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
                     : widget.workTitle ?? '',
                 enabled: !_busy && !_openingItem,
               )
-            else if (!_isWorks && item.url != null && widget.targetUrl != null)
+            else if (!_isWorks &&
+                !_canOpenSiteDocument &&
+                item.url != null &&
+                widget.targetUrl != null)
               RuleDownloadButton(
                 site: widget.site,
                 chapter: ruleSavedChapter(
@@ -1065,7 +1279,7 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
                   publishedDateText: item.date,
                 ),
                 workTitle: widget.workTitle ?? '',
-                renderedFetcher: _fetchRendered,
+                renderedFetcher: _fetchDownloadRendered,
               )
             else
               Icon(
@@ -1080,6 +1294,148 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
       ),
     ),
   );
+
+  // mobile-browse-entry-v1
+  Future<HtmlProbePage> _fetchManuallyAuthenticatedBrowsePage(
+    String input, {
+    required CancelToken cancelToken,
+    required String allowedOrigin,
+    required String groupSelector,
+  }) async {
+    if (!mounted ||
+        cancelToken.isCancelled ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      throw StateError('認証画面を開く操作を中止しました');
+    }
+
+    final request = BrowseAuthRecoveryRequest(
+      input: input,
+      allowedOrigin: allowedOrigin,
+      groupSelector: groupSelector,
+    );
+
+    final page = await Navigator.of(context).push<HtmlProbePage>(
+      MaterialPageRoute<HtmlProbePage>(
+        builder: (_) => RenderedRulePage(
+          url: request.input,
+          allowedOrigin: request.allowedOrigin,
+          groupSelector: request.groupSelector,
+          cancelToken: cancelToken,
+          manualCapture: true,
+        ),
+      ),
+    );
+
+    if (!mounted || cancelToken.isCancelled) {
+      throw StateError('取得を中止しました');
+    }
+    if (page == null) {
+      cancelToken.cancel('認証画面を閉じました');
+      throw StateError('認証画面を閉じました');
+    }
+
+    final fetcher = capturedBrowseRecoveryFetcher(request, page);
+    return fetcher(
+      input,
+      cancelToken: cancelToken,
+      allowedOrigin: allowedOrigin,
+      groupSelector: groupSelector,
+    );
+  }
+
+  Future<void> _openBrowseAuthentication() async {
+    if (!mounted ||
+        _busy ||
+        _moreBusy ||
+        _recoveringBrowse ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+
+    final cancel = _cancel;
+    if (_browseRecovery != null && cancel != null && !cancel.isCancelled) {
+      await _recoverBrowsePage();
+      return;
+    }
+
+    final template = widget.site.rules[widget.kind];
+    if (template?.acquisition != 'renderedDom') return;
+
+    setState(() => _recoveringBrowse = true);
+    try {
+      await _load(recoveredFetcher: _fetchManuallyAuthenticatedBrowsePage);
+    } finally {
+      if (mounted) {
+        setState(() => _recoveringBrowse = false);
+      }
+    }
+  }
+
+  Future<void> _clearBrowseAuthentication() async {
+    if (!Platform.isWindows || _busy || _moreBusy || _recoveringBrowse) {
+      return;
+    }
+
+    final template = widget.site.rules[widget.kind];
+    if (template == null) return;
+
+    final origin = htmlProbeUri(template.pageUrl).origin;
+
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('このサイトの認証Cookieを削除'),
+        content: const Text(
+          '通常閲覧用に保存した、このサイトのCookieを削除します。'
+          '次回、認証やログインが必要になる場合があります。\n\n'
+          '保存画像・サイト設定・お気に入り・履歴は削除しません。'
+          '動画やダウンロード専用の保存領域は対象外です。\n\n'
+          'この操作はCookieの削除です。'
+          'ブラウザーの保存領域全体を削除するものではありません。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('キャンセル'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Cookieを削除'),
+          ),
+        ],
+      ),
+    );
+
+    if (!mounted || approved != true) return;
+
+    setState(() => _recoveringBrowse = true);
+
+    try {
+      await BrowseWebSession.clearCookies(origin);
+      if (!mounted) return;
+
+      BrowseSnapshotCache.shared.remove(_snapshotKey);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'このサイトの認証Cookieを削除しました。'
+            '必要に応じて再読み込みしてください。',
+          ),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('認証Cookieを削除できませんでした')));
+    } finally {
+      if (mounted) {
+        setState(() => _recoveringBrowse = false);
+      }
+    }
+  }
 
   Widget _header() {
     if (_busy) {
@@ -1100,9 +1456,16 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 16),
-      child: SelectableText(
-        _status,
-        style: const TextStyle(color: Colors.white70),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SelectableText(
+            _status,
+            style: const TextStyle(color: Colors.white70),
+          ),
+          if (_browseRecovery != null && !_recoveryForMore)
+            _browseRecoveryButton(),
+        ],
       ),
     );
   }
@@ -1130,6 +1493,29 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
                   : widget.workTitle ?? 'チャプター一覧',
             ),
             actions: [
+              if (widget.site.rules[widget.kind]?.acquisition == 'renderedDom')
+                PopupMenuButton<String>(
+                  tooltip: 'サイトの認証',
+                  enabled: !_busy && !_moreBusy && !_recoveringBrowse,
+                  onSelected: (value) {
+                    if (value == 'open-auth') {
+                      unawaited(_openBrowseAuthentication());
+                    } else if (value == 'clear-auth') {
+                      unawaited(_clearBrowseAuthentication());
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(
+                      value: 'open-auth',
+                      child: Text('ページを開いて確認・認証'),
+                    ),
+                    if (Platform.isWindows)
+                      const PopupMenuItem(
+                        value: 'clear-auth',
+                        child: Text('このサイトの認証Cookieを削除'),
+                      ),
+                  ],
+                ),
               if (_isWorks &&
                   (widget.navigationSite ?? widget.site).searchSettings != null)
                 IconButton(
@@ -1137,6 +1523,7 @@ class _RuleBrowsePageState extends State<RuleBrowsePage> {
                   onPressed: _busy || _openingItem ? null : _openSearch,
                   icon: const Icon(Icons.search),
                 ),
+              const LocalPdfOpenButton(),
               IconButton(
                 tooltip: '保存済みを開く',
                 onPressed: () {

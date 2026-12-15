@@ -9,8 +9,15 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'html_probe.dart';
+import 'raw_search_request.dart';
+import 'browse_webview_state.dart';
+// ios-browse-session-v1
+import 'browse_web_session.dart';
+import 'inspector_navigation_policy.dart';
+// browse-session-persistence-v1
 import 'rendered_list_readiness.dart';
 import 'rendered_rule_capture.dart';
+import 'computed_background_capture.dart';
 
 /// ダウンロード専用。Navigatorや画面のBuildContextを使用しない。
 Future<HtmlProbePage> fetchRenderedDownloadPage(
@@ -19,12 +26,19 @@ Future<HtmlProbePage> fetchRenderedDownloadPage(
   required String allowedOrigin,
   required String groupSelector,
   bool fastForLists = false,
+  bool persistBrowseSession = false,
 }) async {
   if (cancelToken.isCancelled) {
     throw StateError('保存を中断しました');
   }
 
   final target = htmlProbeUri(input);
+  final useBrowseSession = usePersistentBrowseWebView(
+    requested: persistBrowseSession,
+    isWindows: Platform.isWindows,
+    isIOS: Platform.isIOS,
+    isAndroid: Platform.isAndroid,
+  );
 
   if (target.origin != allowedOrigin) {
     throw const FormatException('取得元が一致しません');
@@ -91,7 +105,9 @@ Future<HtmlProbePage> fetchRenderedDownloadPage(
 
     if (Platform.isWindows) {
       // Windows用の環境はアプリ起動中に再利用する。
-      environment = await guarded(_DownloadWebViewEnvironment.get());
+      environment = useBrowseSession
+          ? await guarded(BrowseWebSession.environmentFor(allowedOrigin))
+          : await guarded(_DownloadWebViewEnvironment.get());
     }
 
     environmentMs = totalClock.elapsedMilliseconds;
@@ -112,7 +128,7 @@ Future<HtmlProbePage> fetchRenderedDownloadPage(
     webView = HeadlessInAppWebView(
       webViewEnvironment: environment,
       initialSize: const Size(1024, 768),
-      initialUrlRequest: URLRequest(url: WebUri(target.toString())),
+      initialUrlRequest: URLRequest(url: browseRequestWebUri(input)),
       initialSettings: InAppWebViewSettings(
         javaScriptEnabled: true,
         useShouldOverrideUrlLoading: true,
@@ -121,12 +137,35 @@ Future<HtmlProbePage> fetchRenderedDownloadPage(
         supportMultipleWindows: true,
         allowFileAccessFromFileURLs: false,
         allowUniversalAccessFromFileURLs: false,
-        incognito: true,
+        incognito: !useBrowseSession,
       ),
       onWebViewCreated: (controller) {
         if (!created.isCompleted) created.complete(controller);
       },
       shouldOverrideUrlLoading: (controller, action) async {
+        final value = action.request.url?.toString();
+
+        // iOSの初期内部文書だけを許可する。
+        // 外部接続先の検証条件は変えない。
+        if ((Platform.isIOS || Platform.isAndroid) &&
+            action.isForMainFrame &&
+            value != null &&
+            isTransientBrowseDocument(value)) {
+          return NavigationActionPolicy.ALLOW;
+        }
+
+        if (useBrowseSession) {
+          final permit = InspectorNavigationPolicy(input).allows(
+            action.request.url?.toString(),
+            mainFrame: action.isForMainFrame,
+            selecting: false,
+          );
+
+          return permit
+              ? NavigationActionPolicy.ALLOW
+              : NavigationActionPolicy.CANCEL;
+        }
+
         return allowed(action.request.url)
             ? NavigationActionPolicy.ALLOW
             : NavigationActionPolicy.CANCEL;
@@ -140,6 +179,12 @@ Future<HtmlProbePage> fetchRenderedDownloadPage(
       },
       onLoadStart: (controller, url) {
         navigationGeneration++;
+
+        if ((Platform.isIOS || Platform.isAndroid) &&
+            isTransientBrowseDocument(url?.toString())) {
+          return;
+        }
+
         if (url != null && !allowed(url)) {
           stop(const FormatException('別の取得元への移動を中止しました'));
         }
@@ -251,6 +296,20 @@ function ocrListFingerprint(nodes) {
         stableSince = null;
       } else if (raw is String && raw.length <= 16000) {
         final data = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+
+        if ((Platform.isIOS || Platform.isAndroid) &&
+            isTransientBrowseDocument(data['url'] as String?)) {
+          previousSignature = null;
+          stableSince = null;
+          listReadiness.reset(clock.elapsed);
+
+          // 既存の全体上限とキャンセル判定は維持する。
+          await guarded(
+            Future<void>.delayed(const Duration(milliseconds: 200)),
+          );
+          continue;
+        }
+
         final pageUri = htmlProbeUri(data['url'] as String);
 
         if (pageUri.origin != allowedOrigin) {
@@ -299,7 +358,8 @@ function ocrListFingerprint(nodes) {
     throw new Error('本文画像が見つかりません');
   }
 
-  const source = root.outerHTML;
+  $computedBackgroundCaptureScript
+  const source = ocrCaptureBackgroundHtml($selector);
   if (source.length > 2097152) {
     throw new Error('表示後HTMLが大きすぎます');
   }

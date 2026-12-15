@@ -9,7 +9,15 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'services/html_probe.dart';
+import 'services/raw_search_request.dart';
+import 'manual_browse_navigation_menu.dart';
+import 'services/browse_webview_state.dart';
+// ios-browse-session-v1
+import 'services/browse_web_session.dart';
+// browse-session-persistence-v1
+import 'services/inspector_navigation_policy.dart';
 import 'services/rendered_rule_capture.dart';
+import 'services/computed_background_capture.dart';
 import 'services/rendered_image_readiness.dart';
 
 class RenderedRulePage extends StatefulWidget {
@@ -20,6 +28,7 @@ class RenderedRulePage extends StatefulWidget {
     required this.groupSelector,
     required this.cancelToken,
     this.backgroundMode = false,
+    this.manualCapture = false,
     this.silentMode = false,
     this.imageAttribute,
     this.previewTitle = '',
@@ -31,6 +40,10 @@ class RenderedRulePage extends StatefulWidget {
   final String groupSelector;
   final CancelToken cancelToken;
   final bool backgroundMode;
+
+  // browse-auth-recovery-v1
+  /// 認証用に利用者が開くモード。自動取得はしない。
+  final bool manualCapture;
   final bool silentMode;
 
   /// 本文画像の取得時だけ指定。一覧取得の判定とは分離する。
@@ -52,6 +65,7 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
   bool _silentControls = false;
   bool _polling = false;
   bool _capturing = false;
+  bool _manualNavigationBusy = false;
   bool _finished = false;
   bool _auto = true;
   int _generation = 0;
@@ -65,6 +79,8 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
   @override
   void initState() {
     super.initState();
+    _auto = !widget.manualCapture;
+    _showBrowser = widget.manualCapture;
     _prepare();
 
     widget.cancelToken.whenCancel.then((_) {
@@ -96,12 +112,18 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
           throw StateError('Microsoft Edge WebView2 Runtimeが必要です');
         }
 
-        final support = await getApplicationSupportDirectory();
-        _environment = await WebViewEnvironment.create(
-          settings: WebViewEnvironmentSettings(
-            userDataFolder: p.join(support.path, 'rule-inspector-webview'),
-          ),
-        );
+        if (widget.manualCapture) {
+          _environment = await BrowseWebSession.environmentFor(
+            widget.allowedOrigin,
+          );
+        } else {
+          final support = await getApplicationSupportDirectory();
+          _environment = await WebViewEnvironment.create(
+            settings: WebViewEnvironmentSettings(
+              userDataFolder: p.join(support.path, 'rule-inspector-webview'),
+            ),
+          );
+        }
       }
 
       if (!mounted || _finished) return;
@@ -131,12 +153,65 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
       uri.userInfo.isEmpty &&
       uri.origin == widget.allowedOrigin;
 
+  // manual-browse-controls-all-platforms-v1
+  Future<void> _navigateManualSearchEntry(bool openHome) async {
+    final controller = _controller;
+
+    if (!mounted ||
+        !widget.manualCapture ||
+        controller == null ||
+        _finished ||
+        _capturing ||
+        _manualNavigationBusy ||
+        widget.cancelToken.isCancelled) {
+      return;
+    }
+
+    try {
+      final request = manualSearchEntryRequest(
+        input: widget.url,
+        allowedOrigin: widget.allowedOrigin,
+        openHome: openHome,
+      );
+
+      setState(() {
+        _manualNavigationBusy = true;
+        _auto = false;
+        _generation++;
+        _resetWaiting();
+        _status = openHome
+            ? 'サイトトップを開きます。サイト内で目的のページを開いてください。'
+            : '元の取得先URLを開きます。';
+      });
+
+      await controller.stopLoading();
+
+      if (!mounted || _finished || widget.cancelToken.isCancelled) {
+        return;
+      }
+
+      // WebViewは作り直さず、同じ表示・保存環境で移動する。
+      await controller.loadUrl(urlRequest: URLRequest(url: request));
+    } catch (_) {
+      if (mounted && !_finished) {
+        setState(() {
+          _status = 'ページを開けませんでした。自動再試行は行いません。';
+        });
+      }
+    } finally {
+      if (mounted && !_finished) {
+        setState(() => _manualNavigationBusy = false);
+      }
+    }
+  }
+
   Future<void> _poll() async {
     final controller = _controller;
     if (!mounted ||
         controller == null ||
         _finished ||
         _polling ||
+        _manualNavigationBusy ||
         _capturing ||
         widget.cancelToken.isCancelled) {
       return;
@@ -179,6 +254,16 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
       }
 
       final data = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+
+      if ((Platform.isIOS || Platform.isAndroid) &&
+          isTransientBrowseDocument(data['url'] as String?)) {
+        setState(() {
+          _count = 0;
+          _status = 'ページを読み込み中です。表示されるまでお待ちください。';
+        });
+        return;
+      }
+
       final uri = htmlProbeUri(data['url'] as String);
       if (!_allowed(uri)) {
         throw const FormatException('設定した取得元とは異なるページです');
@@ -238,7 +323,16 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
 
       setState(() {
         // 停止理由・エラーを件数表示で上書きしない。
-        if (_auto) _status = waitingMessage;
+        if (_auto) {
+          _status = waitingMessage;
+        } else if ((Platform.isIOS || Platform.isAndroid) &&
+            widget.manualCapture) {
+          _status = count > 0
+              ? '一覧の候補が$count件見つかりました。'
+                    '目的のページか確認して「このページから取得」を押してください。'
+              : '一覧がまだ見つかりません。'
+                    '必要な認証を行い、目的の一覧が表示されるまでお待ちください。';
+        }
       });
     } catch (error) {
       if (mounted && !_finished && generation == _generation) {
@@ -256,6 +350,7 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
     final controller = _controller;
     if (controller == null ||
         _capturing ||
+        _manualNavigationBusy ||
         _finished ||
         widget.cancelToken.isCancelled) {
       return;
@@ -273,7 +368,8 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
   if (!document.querySelector($selector)) {
     throw new Error('一覧のまとまりが見つかりません');
   }
-  const source = document.documentElement.outerHTML;
+  $computedBackgroundCaptureScript
+  const source = ocrCaptureBackgroundHtml($selector);
   if (source.length > 2097152) {
     throw new Error('表示後HTMLが大きすぎます');
   }
@@ -511,7 +607,23 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
 
   Widget _buildBrowser(BuildContext context) => Scaffold(
     backgroundColor: Colors.black,
-    appBar: AppBar(title: const Text('ページを表示して一覧を取得')),
+    appBar: AppBar(
+      title: Text(widget.manualCapture ? 'ページを確認・認証' : 'ページを表示して一覧を取得'),
+      actions: [
+        if (widget.manualCapture)
+          ManualBrowseNavigationMenu(
+            enabled:
+                _controller != null &&
+                !_capturing &&
+                !_manualNavigationBusy &&
+                !_finished &&
+                !widget.cancelToken.isCancelled,
+            onSelected: (openHome) {
+              unawaited(_navigateManualSearchEntry(openHome));
+            },
+          ),
+      ],
+    ),
     body: SafeArea(
       child: Column(
         children: [
@@ -523,7 +635,14 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
                 Text(_status),
                 const SizedBox(height: 6),
                 Text(
-                  widget.imageAttribute == null
+                  widget.manualCapture
+                      ? '必要な認証を行い、目的の一覧が表示されたことを確認してから'
+                            '「このページから取得」を押してください。'
+                            '通常閲覧と同じアプリ内の保存環境を使用します。'
+                            '外部ブラウザーとは認証状態を共有しません。'
+                            '右上のメニューからサイトトップへ移動できます。'
+                            '認証の自動操作は行いません。'
+                      : widget.imageAttribute == null
                       ? '自動取得は件数・HTMLサイズの安定で判断します。'
                             'ボタン操作が必要なら自動取得をOFFにしてください。'
                       : '自動取得は本文画像URLの件数・順序・内容の安定で判断します。'
@@ -532,9 +651,11 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('一覧が安定したら自動取得'),
+                  title: Text(
+                    widget.manualCapture ? 'この画面では自動取得しません' : '一覧が安定したら自動取得',
+                  ),
                   value: _auto,
-                  onChanged: _capturing
+                  onChanged: _capturing || widget.manualCapture
                       ? null
                       : (value) => setState(() {
                           _auto = value;
@@ -542,7 +663,11 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
                         }),
                 ),
                 FilledButton.icon(
-                  onPressed: _controller == null || _capturing || _count == 0
+                  onPressed:
+                      _controller == null ||
+                          _capturing ||
+                          _manualNavigationBusy ||
+                          _count == 0
                       ? null
                       : _capture,
                   icon: const Icon(Icons.download_outlined),
@@ -557,7 +682,7 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
                 : InAppWebView(
                     webViewEnvironment: _environment,
                     initialUrlRequest: URLRequest(
-                      url: WebUri(_initial.toString()),
+                      url: browseRequestWebUri(widget.url),
                     ),
                     initialSettings: InAppWebViewSettings(
                       javaScriptEnabled: true,
@@ -567,7 +692,12 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
                       supportMultipleWindows: true,
                       allowFileAccessFromFileURLs: false,
                       allowUniversalAccessFromFileURLs: false,
-                      incognito: true,
+                      incognito: !usePersistentBrowseWebView(
+                        requested: widget.manualCapture,
+                        isWindows: Platform.isWindows,
+                        isIOS: Platform.isIOS,
+                        isAndroid: Platform.isAndroid,
+                      ),
                     ),
                     onWebViewCreated: (controller) {
                       _controller = controller;
@@ -577,6 +707,28 @@ class _RenderedRulePageState extends State<RenderedRulePage> {
                       );
                     },
                     shouldOverrideUrlLoading: (controller, action) async {
+                      final value = action.request.url?.toString();
+
+                      if ((Platform.isIOS || Platform.isAndroid) &&
+                          action.isForMainFrame &&
+                          value != null &&
+                          isTransientBrowseDocument(value)) {
+                        return NavigationActionPolicy.ALLOW;
+                      }
+
+                      if (widget.manualCapture) {
+                        final allowed = InspectorNavigationPolicy(widget.url)
+                            .allows(
+                              action.request.url?.toString(),
+                              mainFrame: action.isForMainFrame,
+                              selecting: false,
+                            );
+
+                        return allowed
+                            ? NavigationActionPolicy.ALLOW
+                            : NavigationActionPolicy.CANCEL;
+                      }
+
                       final url = action.request.url;
                       final uri = url == null
                           ? null

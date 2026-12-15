@@ -693,7 +693,7 @@ class BackupService {
 
   static Archive _decodeBackupInput(InputFileStream input) {
     try {
-      return ZipDecoder().decodeBuffer(input);
+      return ZipDecoder().decodeStream(input);
     } catch (error) {
       throw FormatException('ZIPファイルを開けませんでした: $error');
     }

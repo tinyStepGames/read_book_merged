@@ -6,6 +6,9 @@ environment:
   sdk: '^3.12.0'
 
 dependencies:
+  # Native local PDF reader: stage 1.
+  file_selector: 1.1.0
+  pdfrx: 2.2.24
   flutter:
     sdk: flutter
   dio: ^5.4.0
@@ -30,7 +33,7 @@ dependencies:
   media_kit: 1.2.6
   media_kit_video: 2.0.1
   media_kit_libs_video: 1.0.7
-  archive: ^3.6.1
+  archive: ^4.7.1
   file_picker: ^11.0.2
   share_plus: ^12.0.2
   background_downloader: 9.5.4
@@ -49,6 +52,10 @@ flutter:
 
 # Project-local Windows embedded-video script experiment.
 dependency_overrides:
+  pdfrx_engine:
+    path: third_party/pdfrx_engine
+  flutter_inappwebview_ios:
+    path: third_party/flutter_inappwebview_ios
   super_native_extensions:
     path: third_party/super_native_extensions
   flutter_inappwebview_windows:
